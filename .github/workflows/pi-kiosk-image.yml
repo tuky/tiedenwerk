@@ -1,0 +1,58 @@
+name: Experimental Raspberry Pi kiosk image
+
+# Fork-only branch; no release or upstream changes. Credentials are not embedded.
+on:
+  push:
+    branches: [pi-kiosk-image-v1.52.0]
+  workflow_dispatch:
+    inputs:
+      package_run_id:
+        description: Successful ARM64 package workflow run
+        default: '52621432642'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install image preparation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends parted e2fsprogs xz-utils
+      - name: Download verified Raspberry Pi OS Lite 64-bit base
+        run: |
+          mkdir -p image-input image-output
+          cd image-input
+          curl --fail --location --retry 3 --output 2026-12-24-raspios-trixie-arm64-lite.img.xz https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-24/2026-12-24-raspios-trixie-arm64-lite.img.xz
+          echo '32c714792587ada27dc9fb56fce9fe6f5232705d2321635ee6866078427e8e34  2026-12-24-raspios-trixie-arm64-lite.img.xz' | sha256sum -c -
+      - name: Download verified native Tiedenwerk package from CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.package_run_id || '52621432642' }}
+        run: |
+          [[ $PACKAGE_RUN =~ ^[0-9]+$ ]]
+          gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --name tiedenwerk-desktop-arm64 --dir image-input
+          cd image-input
+          sha256sum -c Tiedenwerk_1.52.0_arm64.deb.sha256
+          dpkg-deb -f Tiedenwerk_1.52.0_arm64.deb Package Version Architecture Depends
+      - name: Create flashable image
+        run: |
+          sudo bash desktop/dev/build-pi-image.sh image-input/2026-12-24-raspios-trixie-arm64-lite.img.xz image-input/Tiedenwerk_1.52.0_arm64.deb image-output/Tiedenwerk-Pi-1.52.0-arm64.img.xz
+          sudo chown -R "$(id -u):$(id -g)" image-output
+          xz -l image-output/*.img.xz
+          cd image-output
+          sha256sum -c Tiedenwerk-Pi-1.52.0-arm64.img.xz.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tiedenwerk-pi-kiosk-image-arm64
+          path: image-output/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
