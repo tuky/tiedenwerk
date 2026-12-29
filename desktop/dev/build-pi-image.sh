@@ -16,7 +16,7 @@ USAGE
 [[ ${1:-} != --help ]] || { usage; exit 0; }
 [[ $# == 3 ]] || { usage >&2; exit 2; }
 [[ $EUID == 0 ]] || { echo "Run as root, preferably on a native ARM64 Linux build machine." >&2; exit 2; }
-for tool in realpath losetup lsblk blkid mount umount mountpoint findmnt parted e2fsck resize2fs xz dpkg-deb chroot sha256sum truncate; do
+for tool in realpath losetup lsblk blkid mount umount mountpoint findmnt unshare parted e2fsck resize2fs xz dpkg-deb chroot sha256sum truncate; do
   command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 2; }
 done
 base=$(realpath -e -- "$1")
@@ -66,6 +66,10 @@ parted -s "$loop" resizepart 2 100%
 if command -v partprobe >/dev/null; then partprobe "$loop"; fi
 # Reattach so the kernel sees the enlarged partition, including on CI runners.
 losetup -d "$loop"
+loop=
+if command -v udevadm >/dev/null; then udevadm settle --timeout=30; fi
+for i in {1..30}; do [[ -z $(losetup -j "$image") ]] && break; sleep 1; done
+[[ -z $(losetup -j "$image") ]] || { echo "Resize mapping still busy" >&2; exit 1; }
 loop=$(losetup --find --show --partscan "$image")
 for i in {1..30}; do [[ -b ${loop}p2 ]] && break; sleep 1; done
 e2fsck -pf "${loop}p2" || [[ $? == 1 ]]
@@ -76,12 +80,9 @@ mount "${loop}p1" "$root/boot/firmware"
 [[ -f "$root/boot/firmware/config.txt" ]] || { echo "Raspberry Pi boot files missing." >&2; exit 1; }
 # Confirm the target can actually execute before changing its filesystem further.
 [[ $(chroot "$root" dpkg --print-architecture) == arm64 ]] || { echo "Need a working ARM64 chroot, not armhf." >&2; exit 1; }
-mount --rbind /dev "$root/dev"
-mount --make-rslave "$root/dev"
-mount -t proc proc "$root/proc"
-mount --rbind /sys "$root/sys"
-mount --make-rslave "$root/sys"
 # Keep the host's network namespace for apt but never mount the host /run.
+# Chroot bind mounts are created only in a private mount and PID namespace.
+# Exiting its PID 1 terminates any stray package-maintainer subprocesses.
 for f in resolv.conf policy-rc.d; do
   if [[ $f == resolv.conf ]]; then src="$root/etc/$f"; else src="$root/usr/sbin/$f"; fi
   if [[ -e $src || -L $src ]]; then mv -- "$src" "$work/$f.original"; fi
@@ -90,10 +91,17 @@ cp -L /etc/resolv.conf "$root/etc/resolv.conf"
 printf '#!/bin/sh\nexit 101\n' > "$root/usr/sbin/policy-rc.d"
 chmod 0755 "$root/usr/sbin/policy-rc.d"
 install -m 0644 "$deb" "$root/tmp/Tiedenwerk_arm64.deb"
-chroot "$root" /bin/bash -eux <<'CHROOT'
+unshare --mount --pid --fork --kill-child --mount-proc="$root/proc" \
+  bash -euc '
+    mount --make-rprivate /
+    mount --bind /dev "$1/dev"
+    mount --bind /sys "$1/sys"
+    mount -o remount,bind,ro "$1/sys"
+    exec chroot "$1" /bin/bash -eux
+  ' bash "$root" <<'CHROOT'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends /tmp/Tiedenwerk_arm64.deb cage dbus-user-session dbus-x11 fonts-dejavu wlopm
+apt-get -o Dpkg::Use-Pty=0 install -y --no-install-recommends /tmp/Tiedenwerk_arm64.deb cage dbus-user-session dbus-x11 fonts-dejavu wlopm
 # A dedicated, password-locked, non-admin account. Keep UID 1000 free for Imager.
 id tiedenwerk-kiosk >/dev/null 2>&1 || useradd --uid 2000 --create-home --shell /bin/bash tiedenwerk-kiosk
 passwd --lock tiedenwerk-kiosk
@@ -133,8 +141,14 @@ rm -f "$root/etc/resolv.conf" "$root/usr/sbin/policy-rc.d"
 [[ ! -e $work/resolv.conf.original && ! -L $work/resolv.conf.original ]] || mv "$work/resolv.conf.original" "$root/etc/resolv.conf"
 [[ ! -e $work/policy-rc.d.original && ! -L $work/policy-rc.d.original ]] || mv "$work/policy-rc.d.original" "$root/usr/sbin/policy-rc.d"
 sync
-umount -R "$root"
+umount "$root/boot/firmware"
+umount "$root"
 ! mountpoint -q "$root"
+lsblk -o NAME,TYPE,MOUNTPOINTS "$loop"
+if findmnt -rn -S "${loop}p2"; then
+  echo "Root partition was not unmounted" >&2
+  exit 1
+fi
 # udev and the kernel can briefly retain the partition after recursive unmount.
 # Close the old mapping completely, then check the unmounted filesystem on a
 # fresh loop mapping. Do not ignore a filesystem check failure.
@@ -145,7 +159,7 @@ for i in {1..30}; do
   [[ -z $(losetup -j "$image") ]] && break
   sleep 1
 done
-[[ -z $(losetup -j "$image") ]] || { echo "Image still held by a loop mapping; refusing to compress." >&2; exit 1; }
+[[ -z $(losetup -j "$image") ]] || { echo "Image still held by a loop mapping; refusing to compress." >&2; losetup -j "$image"; exit 1; }
 loop=$(losetup --find --show --partscan "$image")
 for i in {1..30}; do [[ -b ${loop}p2 ]] && break; sleep 1; done
 if command -v udevadm >/dev/null; then udevadm settle --timeout=30; fi
