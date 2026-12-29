@@ -134,9 +134,38 @@ rm -f "$root/etc/resolv.conf" "$root/usr/sbin/policy-rc.d"
 [[ ! -e $work/policy-rc.d.original && ! -L $work/policy-rc.d.original ]] || mv "$work/policy-rc.d.original" "$root/usr/sbin/policy-rc.d"
 sync
 umount -R "$root"
-e2fsck -pf "${loop}p2" || [[ $? == 1 ]]
+! mountpoint -q "$root"
+# udev and the kernel can briefly retain the partition after recursive unmount.
+# Close the old mapping completely, then check the unmounted filesystem on a
+# fresh loop mapping. Do not ignore a filesystem check failure.
 losetup -d "$loop"
 loop=
+if command -v udevadm >/dev/null; then udevadm settle --timeout=30; fi
+for i in {1..30}; do
+  [[ -z $(losetup -j "$image") ]] && break
+  sleep 1
+done
+[[ -z $(losetup -j "$image") ]] || { echo "Image still held by a loop mapping; refusing to compress." >&2; exit 1; }
+loop=$(losetup --find --show --partscan "$image")
+for i in {1..30}; do [[ -b ${loop}p2 ]] && break; sleep 1; done
+if command -v udevadm >/dev/null; then udevadm settle --timeout=30; fi
+[[ -b ${loop}p2 ]]
+if findmnt -rn -S "${loop}p2"; then
+  echo "Root partition unexpectedly mounted after detaching; refusing to check." >&2
+  exit 1
+fi
+for i in {1..5}; do
+  status=0
+  LC_ALL=C e2fsck -pf "${loop}p2" > "$work/fsck.log" 2>&1 || status=$?
+  cat "$work/fsck.log"
+  if [[ $status == 0 || $status == 1 ]]; then break; fi
+  if grep -qi 'in use' "$work/fsck.log" && [[ $i != 5 ]]; then sleep 2; else exit "$status"; fi
+done
+losetup -d "$loop"
+loop=
+if command -v udevadm >/dev/null; then udevadm settle --timeout=30; fi
+for i in {1..30}; do [[ -z $(losetup -j "$image") ]] && break; sleep 1; done
+[[ -z $(losetup -j "$image") ]] || { echo "Image still mapped after fsck; refusing to compress." >&2; exit 1; }
 # Keep the output atomically separate from the original; don't touch any SD card.
 xz -T 2 -3 -c -- "$image" > "$work/result.img.xz"
 xz -t "$work/result.img.xz"
