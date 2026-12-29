@@ -1,0 +1,62 @@
+name: Experimental Linux ARM64 desktop package
+
+# Unofficial branch build: no signing keys, no publication and no upstream
+# release manifest changes. Debian package updates remain manual.
+on:
+  push:
+    branches: [arm64-v1.52.0]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable package version matching the selected source ref (e.g. 1.52.0)
+        required: true
+        default: '1.52.0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+      - name: Build and smoke-test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl file libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev patchelf \
+            dbus dbus-x11 python3-cryptography x11-utils xdotool xfwm4 xvfb xauth
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: desktop/src-tauri
+      - name: Rust tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: Build native ARM64 Debian package
+        env:
+          PACKAGE_VERSION: ${{ inputs.version || '1.52.0' }}
+        run: bash desktop/dev/build-linux-arm64.sh "$PACKAGE_VERSION"
+      - name: Smoke-test packaged app against mock server
+        env:
+          PACKAGE_VERSION: ${{ inputs.version || '1.52.0' }}
+        run: |
+          package="desktop/src-tauri/target/release/bundle/deb/Tiedenwerk_${PACKAGE_VERSION}_arm64.deb"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24' bash desktop/dev/test-package.sh "$package"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tiedenwerk-desktop-arm64
+          path: |
+            desktop/src-tauri/target/release/bundle/deb/*.deb
+            desktop/src-tauri/target/release/bundle/deb/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 14
